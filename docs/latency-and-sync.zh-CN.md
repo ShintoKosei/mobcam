@@ -311,3 +311,29 @@ iPad 走的是 AVCapture + VideoToolbox，无论如何都要编码，所以：
 这三行需要 macOS + Xcode 重新编译 Moblin 并装到 iPad 上。本机是 Windows，改不了也验不了，
 所以放在这里作为路线图。
 
+### 上游现状（2026-12-04 查证 `eerimoq/moblin`）
+
+结论：**上游还没有实现，而且短期内也不会有。**
+
+- 最新 commit 是 `3fb9cb8`（2026-12-03 17:35Z），改的是 VTuber 轮廓，跟编码器无关。
+  本地 `e45b39b` 落后两个 commit，编码器文件没变。
+- 直接读 main 分支的 `VideoEncoderSettings.swift`，`properties()` 与本地逐字一致。
+  在整个仓库搜索 `MaxFrameDelayCount`、`EnableLowLatencyRateControl`、
+  `PrioritizeEncodingSpeedOverQuality`，**三个都是 0 命中**。
+- **PR [#520](https://github.com/eerimoq/moblin/pull/520)**「Fix VideoToolbox expected frame
+  rate for non-30 FPS streams」和 **PR [#521](https://github.com/eerimoq/moblin/pull/521)**
+  「Preserve frame duration when encoding with VideoToolbox」正好对应本文档里发现的
+  `expectedFrameRate` 写死 30，以及另一个"传给 `encodeFrame` 的 duration 被丢弃"的问题。
+  两者都在 2026-10-26 被关闭，`merged: false` —— 代码没合进去。
+- 长流延迟增长的 issue [#414](https://github.com/eerimoq/moblin/issues/414) 和
+  [#410](https://github.com/eerimoq/moblin/issues/410) 也一起关掉了（#414 是 `not_planned`）。
+  维护者在 #414 里说得很直白：未实测的 PR 不收，
+  "try to get your hands on an apple device or ask in Discord if someone is willing to help testing"。
+- 当前 39 个 open PR 里没有一个涉及编码器的低延迟设置。
+
+所以不要等上游更新。真要动，路有两条：自己 fork 后加上面三行并用 Xcode 编译；
+或者先把 #520 / #521 两个分支（`sm9cc/moblin` 的
+`fix/videotoolbox-expected-frame-rate`、`fix/videotoolbox-frame-duration`）cherry-pick 下来，
+它们修的是正确性问题，和低延迟改动互不冲突。但两条路都需要真机验证，
+这也是上游拒绝合入的原因。
+
