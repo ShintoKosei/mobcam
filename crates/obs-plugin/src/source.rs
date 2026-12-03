@@ -7,7 +7,7 @@ use mobcam_core::session::{Handler, Session, Sink};
 use mobcam_core::usbmux::{self, Abort};
 use mobcam_core::{Changed, Level, log, panic};
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ const SETTING_DEVICE: &CStr = c"device";
 const SETTING_PORT: &CStr = c"port";
 const SETTING_HARDWARE_DECODE: &CStr = c"hardware_decode";
 const SETTING_BUFFERING: &CStr = c"buffering";
+const SETTING_AUDIO_OFFSET: &CStr = c"audio_offset";
 const SETTING_CLEAR_ON_DISCONNECT: &CStr = c"clear_on_disconnect";
 const SETTING_DISCONNECT_WHEN_HIDDEN: &CStr = c"disconnect_when_hidden";
 const RECONNECT_DELAY: Duration = Duration::from_millis(1000);
@@ -23,6 +24,7 @@ struct Shared {
     source: obs::Source,
     stopping: AtomicBool,
     clear_on_disconnect: AtomicBool,
+    audio_offset_ns: AtomicI64,
     wakeup: (Mutex<()>, Condvar),
     devices: Mutex<Devices>,
 }
@@ -93,6 +95,15 @@ impl Output {
             logged_channels: Changed::default(),
         }
     }
+
+    fn timestamp(&mut self, pts_us: u64, audio: bool) -> u64 {
+        let timestamp = self.clock.timestamp(pts_us, obs::now_ns);
+        if !audio {
+            return timestamp;
+        }
+        let offset = self.shared.audio_offset_ns.load(Ordering::Relaxed);
+        (timestamp as i64).saturating_add(offset).max(0) as u64
+    }
 }
 
 impl Sink for Output {
@@ -114,7 +125,7 @@ impl Sink for Output {
             height: source.height() as u32,
             full_range,
             trc: media::transfer(source),
-            timestamp: self.clock.timestamp(source.pts() as u64, obs::now_ns),
+            timestamp: self.timestamp(source.pts() as u64, false),
             ..Default::default()
         };
         for plane in 0..(sys::MAX_AV_PLANES as usize).min(ffmpeg::Frame::PLANES) {
@@ -149,7 +160,7 @@ impl Sink for Output {
             speakers,
             frames: source.samples() as u32,
             samples_per_sec: source.sample_rate() as u32,
-            timestamp: self.clock.timestamp(source.pts() as u64, obs::now_ns),
+            timestamp: self.timestamp(source.pts() as u64, true),
             ..Default::default()
         };
         let planes = source.audio_planes().min(sys::MAX_AV_PLANES as usize);
@@ -220,6 +231,7 @@ impl Source {
                 source,
                 stopping: AtomicBool::new(false),
                 clear_on_disconnect: AtomicBool::new(true),
+                audio_offset_ns: AtomicI64::new(0),
                 wakeup: (Mutex::new(()), Condvar::new()),
                 devices: Mutex::new(Devices::default()),
             }),
@@ -271,6 +283,9 @@ impl Source {
         self.shared
             .clear_on_disconnect
             .store(settings.bool(SETTING_CLEAR_ON_DISCONNECT), Ordering::Relaxed);
+        self.shared
+            .audio_offset_ns
+            .store(settings.int(SETTING_AUDIO_OFFSET).saturating_mul(1_000_000), Ordering::Relaxed);
         self.shared.source.set_async_unbuffered(!buffering);
         let restart = port != self.port || hardware_decode != self.hardware_decode || serial != self.serial;
         if restart {
@@ -351,6 +366,7 @@ fn obs_get_defaults(settings: Data) {
     settings.set_default_int(SETTING_PORT, DEFAULT_PORT as i64);
     settings.set_default_bool(SETTING_HARDWARE_DECODE, true);
     settings.set_default_bool(SETTING_BUFFERING, true);
+    settings.set_default_int(SETTING_AUDIO_OFFSET, 0);
     settings.set_default_bool(SETTING_CLEAR_ON_DISCONNECT, true);
     settings.set_default_bool(SETTING_DISCONNECT_WHEN_HIDDEN, false);
 }
@@ -370,6 +386,9 @@ fn obs_get_properties(data: *mut c_void, shared: Option<&Shared>) -> *mut sys::o
     properties
         .add_bool(SETTING_BUFFERING, text(c"Buffering"))
         .set_long_description(text(c"Buffering.Description"));
+    properties
+        .add_int(SETTING_AUDIO_OFFSET, text(c"AudioSyncOffset"), -1000, 1000)
+        .set_long_description(text(c"AudioSyncOffset.Description"));
     properties.add_bool(SETTING_CLEAR_ON_DISCONNECT, text(c"ClearOnDisconnect"));
     properties.add_bool(SETTING_DISCONNECT_WHEN_HIDDEN, text(c"DisconnectWhenHidden"));
     properties
