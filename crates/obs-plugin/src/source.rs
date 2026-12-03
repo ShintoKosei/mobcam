@@ -19,6 +19,8 @@ const SETTING_AUDIO_OFFSET: &CStr = c"audio_offset";
 const SETTING_CLEAR_ON_DISCONNECT: &CStr = c"clear_on_disconnect";
 const SETTING_DISCONNECT_WHEN_HIDDEN: &CStr = c"disconnect_when_hidden";
 const RECONNECT_DELAY: Duration = Duration::from_millis(1000);
+const QUEUE_WARNING_NS: u64 = 100 * 1000 * 1000;
+const QUEUE_WARNING_INTERVAL_NS: u64 = 5 * 1000 * 1000 * 1000;
 
 struct Shared {
     source: obs::Source,
@@ -79,6 +81,7 @@ struct Output {
     shared: Arc<Shared>,
     clock: Clock,
     serial: String,
+    warned_ns: u64,
     logged_pixel_format: Changed<av::AVPixelFormat>,
     logged_sample_format: Changed<av::AVSampleFormat>,
     logged_channels: Changed<i32>,
@@ -90,19 +93,32 @@ impl Output {
             shared,
             clock: Clock::default(),
             serial,
+            warned_ns: 0,
             logged_pixel_format: Changed::default(),
             logged_sample_format: Changed::default(),
             logged_channels: Changed::default(),
         }
     }
 
-    fn timestamp(&mut self, pts_us: u64, audio: bool) -> u64 {
-        let timestamp = self.clock.timestamp(pts_us, obs::now_ns);
+    fn timestamp(&mut self, pts_us: u64, now: u64, audio: bool) -> u64 {
+        let timestamp = self.clock.timestamp(pts_us, || now);
         if !audio {
             return timestamp;
         }
         let offset = self.shared.audio_offset_ns.load(Ordering::Relaxed);
         (timestamp as i64).saturating_add(offset).max(0) as u64
+    }
+
+    fn note_queue(&mut self, now: u64, delay_ns: u64) {
+        if delay_ns < QUEUE_WARNING_NS || now.saturating_sub(self.warned_ns) < QUEUE_WARNING_INTERVAL_NS {
+            return;
+        }
+        self.warned_ns = now;
+        log!(
+            Level::Warning,
+            "video is {} ms behind the fastest frame seen, so the pipeline is queueing",
+            delay_ns / 1_000_000
+        );
     }
 }
 
@@ -119,13 +135,16 @@ impl Sink for Output {
             return;
         };
         let full_range = format_is_full_range || source.is_full_range();
+        let now = obs::now_ns();
+        let timestamp = self.timestamp(source.pts() as u64, now, false);
+        self.note_queue(now, now.saturating_sub(timestamp));
         let mut frame = Frame {
             format,
             width: source.width() as u32,
             height: source.height() as u32,
             full_range,
             trc: media::transfer(source),
-            timestamp: self.timestamp(source.pts() as u64, false),
+            timestamp,
             ..Default::default()
         };
         for plane in 0..(sys::MAX_AV_PLANES as usize).min(ffmpeg::Frame::PLANES) {
@@ -155,12 +174,13 @@ impl Sink for Output {
             }
             return;
         };
+        let timestamp = self.timestamp(source.pts() as u64, obs::now_ns(), true);
         let mut audio = Audio {
             format,
             speakers,
             frames: source.samples() as u32,
             samples_per_sec: source.sample_rate() as u32,
-            timestamp: self.timestamp(source.pts() as u64, true),
+            timestamp,
             ..Default::default()
         };
         let planes = source.audio_planes().min(sys::MAX_AV_PLANES as usize);
@@ -283,9 +303,10 @@ impl Source {
         self.shared
             .clear_on_disconnect
             .store(settings.bool(SETTING_CLEAR_ON_DISCONNECT), Ordering::Relaxed);
-        self.shared
-            .audio_offset_ns
-            .store(settings.int(SETTING_AUDIO_OFFSET).saturating_mul(1_000_000), Ordering::Relaxed);
+        self.shared.audio_offset_ns.store(
+            settings.int(SETTING_AUDIO_OFFSET).saturating_mul(1_000_000),
+            Ordering::Relaxed,
+        );
         self.shared.source.set_async_unbuffered(!buffering);
         let restart = port != self.port || hardware_decode != self.hardware_decode || serial != self.serial;
         if restart {

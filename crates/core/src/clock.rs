@@ -18,9 +18,7 @@ impl Clock {
             return now;
         };
         let arrival_ns = (now as i64).saturating_sub(pts_ns);
-        if !self.anchored {
-            self.anchor(arrival_ns, now);
-        } else if arrival_ns.saturating_sub(self.offset_ns).unsigned_abs() > RESYNC_NS.unsigned_abs() {
+        if !self.anchored || arrival_ns.saturating_sub(self.offset_ns).unsigned_abs() > RESYNC_NS.unsigned_abs() {
             self.anchor(arrival_ns, now);
         } else {
             if arrival_ns < self.floor_ns || now.saturating_sub(self.window_start_ns) > WINDOW_NS {

@@ -11,7 +11,7 @@
 | 声音比画面晚约 40–50 毫秒 | AAC 编码器的预填充（priming）样本，协议不携带这个延迟 | 新增「音频同步偏移」设置，设成 −45 左右 |
 | 用一段时间后越来越不同步，偶尔"啪"地跳一下 | 视频时间戳跟手机晶振走，OBS 的音频走采样计数，两者频率差会累积；超过 70 毫秒时 OBS 硬对齐一次 | 时间戳映射改成带漂移校正 |
 | 卡顿、切镜头、重连之后偏移量变了一个值 | 旧实现按"两次时间戳差超过 5 秒"重新锚定，整条时间线平移，而 OBS 的音频时间线不跟着平移 | 重锚阈值改成 2 秒，且只认"到达时间"偏离，不认流内的间隔 |
-| USB 下仍有 60–120 毫秒延迟 | 手机端帧定时器量化 + 编码器一拍 + OBS 异步缓冲 | 见下面「延迟预算」；可关 Buffering、改用 Opus |
+| USB 下画面仍有 100–160 毫秒延迟 | 采集 1–2 帧 + 编码 1 帧 + 解码 1 帧 + OBS 0–1 帧，链路本身只占 1–3 毫秒 | 见「视频：一拍一拍算下来是 3–5 帧」；提高帧率到 60 fps 直接减半 |
 
 ## 一、链路和时间戳
 
@@ -102,19 +102,29 @@ if (uint64_diff(in.timestamp, os_time) < MAX_TS_VAR) {   /* MAX_TS_VAR = 2 秒 *
 
 ## 三、延迟预算
 
+### 视频：一拍一拍算下来是 3–5 帧
+
 | 环节 | 代价 | 依据 |
 | --- | --- | --- |
-| 手机帧定时器量化 | 0–33 毫秒（30 fps） | `VideoUnit.startFrameTimer`，PTS 落在 `1/fps` 网格上 |
-| VideoToolbox 编码 | 约 1 帧，16–33 毫秒 | `VideoEncoderSettings.properties()` 设了 `RealTime`，`allowFrameReordering` 默认 false |
-| USB 传输 | 1–3 毫秒 | usbmuxd 走 USB 批量端点 |
+| iOS 摄像头采集 | 1–2 帧 | `AVCaptureSession` 的固有流水线，Moblin 改不了 |
+| 特效渲染 | 不到 1 帧 | `VideoEffectsProcessor` 走 Metal |
+| VideoToolbox 编码 | 1 帧 | `VideoEncoderSettings.properties()` 设了 `RealTime`，`allowFrameReordering` 默认 false。开了 B 帧会多 150 毫秒，而且 `MobcamStream` 把 `decodeTimeStampOffset` 丢掉了（`videoEncoderOutputSampleBuffer(_:sampleBuffer:_:)` 第三个参数是 `_`） |
+| USB 传输 | 1–3 毫秒 | usbmuxd 走 USB 批量端点，链路不是瓶颈 |
 | 主机读 socket | 0 | `usbmux.rs` 的 100 毫秒只是读超时，数据一到 `read()` 立刻返回，不是轮询间隔 |
-| 解码 | 5–10 毫秒 | `codec.rs:127` 设了 `AV_CODEC_FLAG_LOW_DELAY` 且 `thread_type = FF_THREAD_SLICE`，没有帧级流水线延迟 |
-| OBS 异步缓冲 | 1–2 帧，16–66 毫秒 | `source.rs:289`，`buffering` 默认 true |
-| 合计 | 约 60–120 毫秒 | |
+| 解码 | 1 帧 | `codec.rs:127` 设了 `AV_CODEC_FLAG_LOW_DELAY` 和 `FF_THREAD_SLICE`，没有帧级流水线延迟。硬件解码要多一次 GPU→CPU 拷贝，而且 `AV_CODEC_FLAG_LOW_DELAY` 对硬解不起作用 |
+| OBS 异步缓冲 | 0–1 帧 | `buffering` 默认 true |
+| 合计（30 fps） | 约 100–160 毫秒 | |
+| 合计（60 fps） | 约 50–80 毫秒 | |
 
-USB 也"有延迟"是正常的：这不是传输慢，而是编码、解码、渲染各占一拍。
+两点需要澄清：
 
-### 还有一个隐藏的延迟炸弹
+- 内置摄像头**不经过** `VideoUnit` 的帧定时器（`startFrameTimer` 只服务于
+  `bufferedVideoBuiltins` 和补帧逻辑，内置摄像头是 `captureOutput` 直接送进编码器），
+  所以视频路径上没有"网格量化"这一项。
+- 视频延迟的大头在手机上（采集 + 编码 2–3 帧），USB 只占 1–3 毫秒。所以"插上 USB
+  就该没有延迟"这个预期本身不成立；能压的是帧率（60 fps 直接减半）和主机侧那一两帧。
+
+### 队列积压：唯一可能变成几百毫秒的部分
 
 Moblin 的拥塞控制：
 
@@ -131,12 +141,21 @@ private let congestionThresholeBytes = 10_000_000   // 10 MB
 建议 Moblin 侧把它改成按时间算（例如 200 毫秒 × 当前码率 ≈ 200 KB），这个改动在
 Moblin 仓库，不在本仓库。
 
+为了能把"固有延迟"和"积压"分开，插件现在会在积压时往 OBS 日志里写一行警告：
+
+```
+video is 240 ms behind the fastest frame seen, so the pipeline is queueing
+```
+
+它比较的是"这一帧到达时间"和"见过的最快到达时间"之差，所以健康状态下是 0，
+超过 100 毫秒才报，最多 5 秒一条。看到这行说明主机侧在排队，不是链路问题。
+
 ## 四、本次改动
 
 | 文件 | 改动 |
 | --- | --- |
 | `crates/core/src/clock.rs` | 重写时间戳映射：窗口最小值 + 每秒 1 毫秒滑动 + 2 秒重锚；7 个单元测试 |
-| `crates/obs-plugin/src/source.rs` | 新增 `audio_offset` 设置（毫秒，−1000–1000），叠加到音频时间戳 |
+| `crates/obs-plugin/src/source.rs` | 新增 `audio_offset` 设置（毫秒，−1000–1000），叠加到音频时间戳；积压超过 100 毫秒时往日志写警告 |
 | `crates/obs-plugin/data/locale/zh-CN.ini` | 简体中文界面 |
 | `README.zh-CN.md`、`crates/obs-plugin/README.zh-CN.md` | 中文文档 |
 
@@ -152,3 +171,16 @@ Moblin 仓库，不在本仓库。
    单调增大，改动后应该基本不变。
 3. 延迟：OBS 里加一个秒表画面（手机显示计时器）和摄像头画面并排，截图对比两个
    数字的差值，就是端到端延迟。
+
+## 六、还能再压的几项（按效果排序）
+
+1. **Moblin 里把帧率调到 60**。每一帧的流水线延迟减半，100–160 毫秒变成 50–80 毫秒。
+   这是唯一一个量级上的改善，代价是码率和发热。
+2. **关掉插件的「使用硬件视频解码」**。`AV_CODEC_FLAG_LOW_DELAY` 对硬解不生效，而且
+   每帧要 `av_hwframe_transfer_data` 把 NV12 从 GPU 拷回内存，这一步会等 GPU 排空。
+   软解配 `FF_THREAD_SLICE` 反而更稳，代价是 CPU。
+3. **关掉「缓冲」**。省 OBS 侧 0–1 帧，代价是重复帧和撕裂变多。
+4. **确认 Moblin 里没开 B 帧**（`allowFrameReordering`）。开了会多 150 毫秒，而且
+   `MobcamStream` 明确忽略了解码时间戳偏移。
+5. **看日志里有没有 `video is ... ms behind`**。有的话是积压，去查 Moblin 的 10 MB
+   阈值，以及主机端有没有别的插件在堵接收线程。
