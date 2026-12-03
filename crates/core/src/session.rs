@@ -2,8 +2,12 @@ use crate::decoder::{Decoder, INPUT_PADDING};
 use crate::protocol::{self, DeviceHello};
 use crate::usbmux::{self, Abort, Stream};
 use crate::{Level, log};
+use std::time::{Duration, Instant};
 
 pub use crate::decoder::Sink;
+
+const DECODE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+const DECODE_REPORT_THRESHOLD_NS: u64 = 5 * 1000 * 1000;
 
 pub trait Handler: Sink {
     fn hello(&mut self, _hello: &DeviceHello) {}
@@ -43,6 +47,10 @@ impl Session {
             decoder: &mut self.decoder,
             stream,
             serial,
+            decoded_frames: 0,
+            decoded_ns: 0,
+            worst_ns: 0,
+            reported: Instant::now(),
         };
         connection.run(&mut handler, abort);
         Some(handler)
@@ -53,6 +61,10 @@ struct Connection<'a> {
     decoder: &'a mut Decoder,
     stream: Stream,
     serial: String,
+    decoded_frames: u64,
+    decoded_ns: u64,
+    worst_ns: u64,
+    reported: Instant,
 }
 
 impl Connection<'_> {
@@ -61,6 +73,29 @@ impl Connection<'_> {
         if !abort.aborted() {
             log!(Level::Info, "disconnected from {}", self.serial);
         }
+    }
+
+    fn note_decode(&mut self, elapsed_ns: u64) {
+        self.decoded_frames += 1;
+        self.decoded_ns += elapsed_ns;
+        self.worst_ns = self.worst_ns.max(elapsed_ns);
+        if self.reported.elapsed() < DECODE_REPORT_INTERVAL {
+            return;
+        }
+        let average = self.decoded_ns / self.decoded_frames.max(1);
+        if average > DECODE_REPORT_THRESHOLD_NS {
+            log!(
+                Level::Info,
+                "decoding takes {:.1} ms a frame on average and {:.1} ms at worst, over {} frames",
+                average as f64 / 1_000_000.0,
+                self.worst_ns as f64 / 1_000_000.0,
+                self.decoded_frames
+            );
+        }
+        self.decoded_frames = 0;
+        self.decoded_ns = 0;
+        self.worst_ns = 0;
+        self.reported = Instant::now();
     }
 
     fn receive(&mut self, handler: &mut dyn Handler, abort: &dyn Abort) {
@@ -86,7 +121,12 @@ impl Connection<'_> {
             if self.stream.read_exact(&mut buffer[..payload_size], abort).is_err() {
                 break;
             }
-            if !self.handle_message(handler, kind, &buffer[..payload_size]) {
+            let started = Instant::now();
+            let handled = self.handle_message(handler, kind, &buffer[..payload_size]);
+            if kind == protocol::MESSAGE_VIDEO_FRAME {
+                self.note_decode(started.elapsed().as_nanos() as u64);
+            }
+            if !handled {
                 break;
             }
         }

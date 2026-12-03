@@ -124,6 +124,14 @@ if (uint64_diff(in.timestamp, os_time) < MAX_TS_VAR) {   /* MAX_TS_VAR = 2 秒 *
 - 视频延迟的大头在手机上（采集 + 编码 2–3 帧），USB 只占 1–3 毫秒。所以"插上 USB
   就该没有延迟"这个预期本身不成立；能压的是帧率（60 fps 直接减半）和主机侧那一两帧。
 
+### 一次实测（1920x1440 @ 60 fps，HEVC，Moblin 40.1.0）
+
+- OBS 画布 1920x1440 @ 60，和源一致，没有缩放。
+- 解码器是 `hevc_cuvid on cuda`（NVDEC）。日志里 `hevc_amf` 先被尝试并失败，那是 AMD 的
+  解码器，在 NVIDIA 上必然打不开，随后落到 cuvid，属正常，不影响延迟。
+- 体感 100 毫秒出头 = 6 帧，正好落在上表 100–160 毫秒的下沿。也就是说主机侧没有明显
+  浪费，剩下的时间花在手机的采集和编码上。
+
 ### 队列积压：唯一可能变成几百毫秒的部分
 
 Moblin 的拥塞控制：
@@ -171,14 +179,24 @@ video is 240 ms behind the fastest frame seen, so the pipeline is queueing
    单调增大，改动后应该基本不变。
 3. 延迟：OBS 里加一个秒表画面（手机显示计时器）和摄像头画面并排，截图对比两个
    数字的差值，就是端到端延迟。
+4. 主机侧解码耗时：插件每 10 秒检查一次，平均每帧超过 5 毫秒就往日志写一行
+   `decoding takes 12.3 ms a frame on average and 20.1 ms at worst, over 596 frames`。
+   有这行说明主机是瓶颈；没有这行说明时间花在手机上（采集和编码）。
+5. 传输层：`A:/tmp/mobcam_probe.py` 直接走 usbmuxd 连 7790，打印 hello 往返时间、
+   码率、每种消息的频率和到达漂移。**它会踢掉 OBS 的连接**（Moblin 只接受一个 host），
+   所以要在停掉 OBS 来源之后跑。
 
 ## 六、还能再压的几项（按效果排序）
 
 1. **Moblin 里把帧率调到 60**。每一帧的流水线延迟减半，100–160 毫秒变成 50–80 毫秒。
    这是唯一一个量级上的改善，代价是码率和发热。
-2. **关掉插件的「使用硬件视频解码」**。`AV_CODEC_FLAG_LOW_DELAY` 对硬解不生效，而且
-   每帧要 `av_hwframe_transfer_data` 把 NV12 从 GPU 拷回内存，这一步会等 GPU 排空。
-   软解配 `FF_THREAD_SLICE` 反而更稳，代价是 CPU。
+2. **硬件解码不一定要关**。`AV_CODEC_FLAG_LOW_DELAY` 对硬解本身无效，但 FFmpeg 的 cuvid
+   解码器会用它把 `ulMaxDisplayDelay` 从 4 降到 0（`cuviddec.c`：
+   `(avctx->flags & AV_CODEC_FLAG_LOW_DELAY) ? 0 : CUVID_MAX_DISPLAY_DELAY`），而插件在
+   `open()` 之前就设了这个标志，所以硬解这条路径已经是最低延迟配置。它的代价只是每帧
+   多一次 `av_hwframe_transfer_data`（1440p NV12 约 4 MB 的 GPU→CPU 拷贝，并且要等 GPU
+   排空，折合 0.5–1 帧）。1440p60 下软解更吃 CPU，硬解通常还是划算的。要判断谁快，
+   看日志里 `decoding HEVC 1920x1440 in ...` 那行，再对比下面的解码耗时。
 3. **关掉「缓冲」**。省 OBS 侧 0–1 帧，代价是重复帧和撕裂变多。
 4. **确认 Moblin 里没开 B 帧**（`allowFrameReordering`）。开了会多 150 毫秒，而且
    `MobcamStream` 明确忽略了解码时间戳偏移。
