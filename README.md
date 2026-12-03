@@ -4,6 +4,8 @@
   <img src="logo/logo-mobcam-no-background.png" alt="Mobcam logo" width="200">
 </p>
 
+English | [简体中文](README.zh-CN.md)
+
 Use an iPhone or iPad running [Moblin](https://github.com/eerimoq/moblin) as a
 low latency camera on the computer, over a USB cable.
 
