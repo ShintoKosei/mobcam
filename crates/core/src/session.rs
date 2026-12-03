@@ -8,6 +8,7 @@ pub use crate::decoder::Sink;
 
 const DECODE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const DECODE_REPORT_THRESHOLD_NS: u64 = 5 * 1000 * 1000;
+const KEYFRAME_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub trait Handler: Sink {
     fn hello(&mut self, _hello: &DeviceHello) {}
@@ -51,6 +52,12 @@ impl Session {
             decoded_ns: 0,
             worst_ns: 0,
             reported: Instant::now(),
+            keyframes: 0,
+            keyframe_bytes: 0,
+            largest_keyframe: 0,
+            last_keyframe: None,
+            keyframe_gap_ns: 0,
+            keyframe_reported: Instant::now(),
         };
         connection.run(&mut handler, abort);
         Some(handler)
@@ -65,6 +72,12 @@ struct Connection<'a> {
     decoded_ns: u64,
     worst_ns: u64,
     reported: Instant,
+    keyframes: u64,
+    keyframe_bytes: u64,
+    largest_keyframe: usize,
+    last_keyframe: Option<Instant>,
+    keyframe_gap_ns: u64,
+    keyframe_reported: Instant,
 }
 
 impl Connection<'_> {
@@ -98,6 +111,34 @@ impl Connection<'_> {
         self.reported = Instant::now();
     }
 
+    fn note_keyframe(&mut self, bytes: usize) {
+        let now = Instant::now();
+        if let Some(previous) = self.last_keyframe {
+            self.keyframe_gap_ns += now.duration_since(previous).as_nanos() as u64;
+        }
+        self.last_keyframe = Some(now);
+        self.keyframes += 1;
+        self.keyframe_bytes += bytes as u64;
+        self.largest_keyframe = self.largest_keyframe.max(bytes);
+        if self.keyframe_reported.elapsed() < KEYFRAME_REPORT_INTERVAL || self.keyframes < 2 {
+            return;
+        }
+        let gaps = (self.keyframes - 1).max(1) as f64;
+        log!(
+            Level::Info,
+            "keyframes arrive every {:.1} s, {:.0} KB on average and {:.0} KB at worst",
+            self.keyframe_gap_ns as f64 / gaps / 1_000_000_000.0,
+            self.keyframe_bytes as f64 / self.keyframes as f64 / 1024.0,
+            self.largest_keyframe as f64 / 1024.0,
+        );
+        self.keyframes = 0;
+        self.keyframe_bytes = 0;
+        self.largest_keyframe = 0;
+        self.keyframe_gap_ns = 0;
+        self.last_keyframe = None;
+        self.keyframe_reported = now;
+    }
+
     fn receive(&mut self, handler: &mut dyn Handler, abort: &dyn Abort) {
         if !self.stream.write_all(&protocol::pack_host_hello()) {
             log!(Level::Warning, "failed to say hello");
@@ -125,6 +166,11 @@ impl Connection<'_> {
             let handled = self.handle_message(handler, kind, &buffer[..payload_size]);
             if kind == protocol::MESSAGE_VIDEO_FRAME {
                 self.note_decode(started.elapsed().as_nanos() as u64);
+                if let Some(frame) = protocol::unpack_video_frame(&buffer[..payload_size])
+                    && frame.keyframe
+                {
+                    self.note_keyframe(frame.data.len());
+                }
             }
             if !handled {
                 break;
