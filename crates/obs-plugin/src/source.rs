@@ -150,8 +150,8 @@ impl Sink for Output {
             self.logged_priming = true;
             log!(
                 Level::Info,
-                "compensating {} ms of AAC encoder priming at {} Hz",
-                -priming / 1_000_000,
+                "compensating {:.1} ms of AAC encoder priming at {} Hz",
+                -priming as f64 / 1_000_000.0,
                 config.sample_rate
             );
         }
