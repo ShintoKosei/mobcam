@@ -128,8 +128,9 @@ def build(args: argparse.Namespace) -> None:
     platform = setup()
     dependencies()
     if platform == "macos":
-        import_certificate(args, os.urandom(16).hex())
-        build_products(args.codesign_application_identity)
+        if args.codesign_certificate:
+            import_certificate(args, os.urandom(16).hex())
+        build_products(args.codesign_application_identity or None)
         package_products(
             installer=True,
             signing=Signing(
