@@ -2,7 +2,7 @@ use crate::devices::{Device, Devices};
 use crate::obs::{self, Audio, Data, Frame, Properties, Property, media, sys, text};
 use mobcam_core::clock::Clock;
 use mobcam_core::ffmpeg::{self, sys as av};
-use mobcam_core::protocol::{DEFAULT_PORT, DeviceHello};
+use mobcam_core::protocol::{AUDIO_CODEC_AAC_LC, AudioConfig, DEFAULT_PORT, DeviceHello};
 use mobcam_core::session::{Handler, Session, Sink};
 use mobcam_core::usbmux::{self, Abort};
 use mobcam_core::{Changed, Level, log, panic};
@@ -16,17 +16,20 @@ const SETTING_PORT: &CStr = c"port";
 const SETTING_HARDWARE_DECODE: &CStr = c"hardware_decode";
 const SETTING_BUFFERING: &CStr = c"buffering";
 const SETTING_AUDIO_OFFSET: &CStr = c"audio_offset";
+const SETTING_AUDIO_AUTO_DELAY: &CStr = c"audio_auto_delay";
 const SETTING_CLEAR_ON_DISCONNECT: &CStr = c"clear_on_disconnect";
 const SETTING_DISCONNECT_WHEN_HIDDEN: &CStr = c"disconnect_when_hidden";
 const RECONNECT_DELAY: Duration = Duration::from_millis(1000);
 const QUEUE_WARNING_NS: u64 = 100 * 1000 * 1000;
 const QUEUE_WARNING_INTERVAL_NS: u64 = 5 * 1000 * 1000 * 1000;
+const AAC_PRIMING_SAMPLES: i64 = 2112;
 
 struct Shared {
     source: obs::Source,
     stopping: AtomicBool,
     clear_on_disconnect: AtomicBool,
     audio_offset_ns: AtomicI64,
+    audio_auto_delay: AtomicBool,
     wakeup: (Mutex<()>, Condvar),
     devices: Mutex<Devices>,
 }
@@ -85,6 +88,9 @@ struct Output {
     logged_pixel_format: Changed<av::AVPixelFormat>,
     logged_sample_format: Changed<av::AVSampleFormat>,
     logged_channels: Changed<i32>,
+    audio_codec: u8,
+    audio_sample_rate: i32,
+    logged_priming: bool,
 }
 
 impl Output {
@@ -97,6 +103,9 @@ impl Output {
             logged_pixel_format: Changed::default(),
             logged_sample_format: Changed::default(),
             logged_channels: Changed::default(),
+            audio_codec: AUDIO_CODEC_AAC_LC,
+            audio_sample_rate: 0,
+            logged_priming: false,
         }
     }
 
@@ -105,8 +114,18 @@ impl Output {
         if !audio {
             return timestamp;
         }
-        let offset = self.shared.audio_offset_ns.load(Ordering::Relaxed);
+        let offset = self.shared.audio_offset_ns.load(Ordering::Relaxed) + self.priming_ns();
         (timestamp as i64).saturating_add(offset).max(0) as u64
+    }
+
+    fn priming_ns(&self) -> i64 {
+        if self.audio_codec != AUDIO_CODEC_AAC_LC
+            || self.audio_sample_rate <= 0
+            || !self.shared.audio_auto_delay.load(Ordering::Relaxed)
+        {
+            return 0;
+        }
+        -AAC_PRIMING_SAMPLES * 1_000_000_000 / i64::from(self.audio_sample_rate)
     }
 
     fn note_queue(&mut self, now: u64, delay_ns: u64) {
@@ -123,6 +142,21 @@ impl Output {
 }
 
 impl Sink for Output {
+    fn audio_config(&mut self, config: &AudioConfig<'_>) {
+        self.audio_codec = config.codec;
+        self.audio_sample_rate = config.sample_rate;
+        let priming = self.priming_ns();
+        if !self.logged_priming && priming != 0 {
+            self.logged_priming = true;
+            log!(
+                Level::Info,
+                "compensating {} ms of AAC encoder priming at {} Hz",
+                -priming / 1_000_000,
+                config.sample_rate
+            );
+        }
+    }
+
     fn video(&mut self, source: &ffmpeg::Frame) {
         let Some((format, format_is_full_range)) = media::video_format(source.pixel_format()) else {
             if self.logged_pixel_format.changed(source.pixel_format()) {
@@ -252,6 +286,7 @@ impl Source {
                 stopping: AtomicBool::new(false),
                 clear_on_disconnect: AtomicBool::new(true),
                 audio_offset_ns: AtomicI64::new(0),
+                audio_auto_delay: AtomicBool::new(true),
                 wakeup: (Mutex::new(()), Condvar::new()),
                 devices: Mutex::new(Devices::default()),
             }),
@@ -307,6 +342,9 @@ impl Source {
             settings.int(SETTING_AUDIO_OFFSET).saturating_mul(1_000_000),
             Ordering::Relaxed,
         );
+        self.shared
+            .audio_auto_delay
+            .store(settings.bool(SETTING_AUDIO_AUTO_DELAY), Ordering::Relaxed);
         self.shared.source.set_async_unbuffered(!buffering);
         let restart = port != self.port || hardware_decode != self.hardware_decode || serial != self.serial;
         if restart {
@@ -388,6 +426,7 @@ fn obs_get_defaults(settings: Data) {
     settings.set_default_bool(SETTING_HARDWARE_DECODE, true);
     settings.set_default_bool(SETTING_BUFFERING, true);
     settings.set_default_int(SETTING_AUDIO_OFFSET, 0);
+    settings.set_default_bool(SETTING_AUDIO_AUTO_DELAY, true);
     settings.set_default_bool(SETTING_CLEAR_ON_DISCONNECT, true);
     settings.set_default_bool(SETTING_DISCONNECT_WHEN_HIDDEN, false);
 }
@@ -407,6 +446,9 @@ fn obs_get_properties(data: *mut c_void, shared: Option<&Shared>) -> *mut sys::o
     properties
         .add_bool(SETTING_BUFFERING, text(c"Buffering"))
         .set_long_description(text(c"Buffering.Description"));
+    properties
+        .add_bool(SETTING_AUDIO_AUTO_DELAY, text(c"AudioAutoDelay"))
+        .set_long_description(text(c"AudioAutoDelay.Description"));
     properties
         .add_int(SETTING_AUDIO_OFFSET, text(c"AudioSyncOffset"), -1000, 1000)
         .set_long_description(text(c"AudioSyncOffset.Description"));

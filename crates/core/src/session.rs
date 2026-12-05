@@ -183,7 +183,7 @@ impl Connection<'_> {
             protocol::MESSAGE_DEVICE_HELLO => self.handle_message_device_hello(handler, payload),
             protocol::MESSAGE_VIDEO_CONFIG => self.handle_message_video_config(payload),
             protocol::MESSAGE_VIDEO_FRAME => self.handle_message_video_frame(handler, payload),
-            protocol::MESSAGE_AUDIO_CONFIG => self.handle_message_audio_config(payload),
+            protocol::MESSAGE_AUDIO_CONFIG => self.handle_message_audio_config(handler, payload),
             protocol::MESSAGE_AUDIO_FRAME => self.handle_message_audio_frame(handler, payload),
             _ => true,
         }
@@ -225,9 +225,10 @@ impl Connection<'_> {
         }
     }
 
-    fn handle_message_audio_config(&mut self, payload: &[u8]) -> bool {
+    fn handle_message_audio_config(&mut self, handler: &mut dyn Handler, payload: &[u8]) -> bool {
         match protocol::unpack_audio_config(payload) {
             Some(config) => {
+                handler.audio_config(&config);
                 self.decoder.configure_audio(&config);
             }
             None => {

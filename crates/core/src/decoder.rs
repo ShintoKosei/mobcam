@@ -202,6 +202,7 @@ impl Stream {
 pub trait Sink {
     fn video(&mut self, frame: &ffmpeg::Frame);
     fn audio(&mut self, frame: &ffmpeg::Frame);
+    fn audio_config(&mut self, _config: &AudioConfig<'_>) {}
 }
 
 pub struct Decoder {
