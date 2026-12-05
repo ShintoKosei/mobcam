@@ -7,6 +7,7 @@ pub struct Clock {
     anchored: bool,
     offset_ns: i64,
     floor_ns: i64,
+    window_min_ns: i64,
     window_start_ns: u64,
     previous_ns: u64,
 }
@@ -21,10 +22,15 @@ impl Clock {
         if !self.anchored || arrival_ns.saturating_sub(self.offset_ns).unsigned_abs() > RESYNC_NS.unsigned_abs() {
             self.anchor(arrival_ns, now);
         } else {
-            if arrival_ns < self.floor_ns || now.saturating_sub(self.window_start_ns) > WINDOW_NS {
+            if arrival_ns < self.floor_ns {
                 self.floor_ns = arrival_ns;
+            }
+            if now.saturating_sub(self.window_start_ns) > WINDOW_NS {
+                self.floor_ns = self.window_min_ns;
+                self.window_min_ns = arrival_ns;
                 self.window_start_ns = now;
             }
+            self.window_min_ns = self.window_min_ns.min(arrival_ns);
             let elapsed_ns = now.saturating_sub(self.previous_ns) as i64;
             let limit = elapsed_ns.saturating_mul(SLEW_NS_PER_SEC) / 1_000_000_000;
             let step = self.floor_ns.saturating_sub(self.offset_ns).clamp(-limit, limit);
@@ -38,6 +44,7 @@ impl Clock {
         self.anchored = true;
         self.offset_ns = arrival_ns;
         self.floor_ns = arrival_ns;
+        self.window_min_ns = arrival_ns;
         self.window_start_ns = now_ns;
         self.previous_ns = now_ns;
     }
@@ -137,5 +144,29 @@ mod tests {
             let distance = pair[1] - pair[0];
             assert!(distance.abs_diff(FRAME_NS) < 200_000, "a frame moved {distance} ns");
         }
+    }
+
+    #[test]
+    fn a_late_frame_at_the_window_boundary_does_not_raise_the_floor() {
+        let mut clock = Clock::default();
+        let mut now = 1_000_000_000;
+        let mut pts_us = 2_000_000;
+        let mut boundary_arrival = 0;
+        for index in 0..=600 {
+            // A keyframe lands on the ten second boundary and arrives late.
+            let late = if index == 600 { 50_000_000 } else { 0 };
+            now += FRAME_NS + late;
+            if index == 600 {
+                boundary_arrival = (now as i64) - (pts_us as i64) * 1000;
+            }
+            run(&mut clock, pts_us, &mut now);
+            pts_us += FRAME_NS / 1000;
+        }
+        assert!(
+            clock.floor_ns < boundary_arrival,
+            "the floor rose to the late frame: {} against {}",
+            clock.floor_ns,
+            boundary_arrival
+        );
     }
 }
